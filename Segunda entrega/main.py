@@ -1,0 +1,179 @@
+from fastapi import FastAPI, HTTPException, Query
+from bson import ObjectId
+from typing import List
+from db import filmes_collection, usuarios_collection, avaliacoes_collection
+from schemas import FilmeCreate, UsuarioCreate, AvaliacaoCreate, AvaliacaoPublica
+
+app = FastAPI(title="Sistema de Avaliação de Filmes")
+
+
+@app.get("/filmes", response_model=List[dict])
+def listar_filmes():
+    filmes = list(filmes_collection.find())
+    result = []
+    for f in filmes:
+        avals = list(avaliacoes_collection.find({"id_filme": str(f["_id"])}))
+        notas = [a["nota"] for a in avals]
+        avaliacoes_publicas = []
+
+        for a in avals:
+            usuario = usuarios_collection.find_one({"cpf": a["cpf_usuario"]})
+            nome = usuario["nome"] if usuario else "Desconhecido"
+            avaliacoes_publicas.append({
+                "nome": nome,
+                "nota": a["nota"],
+                "comentario": a["comentario"]
+            })
+
+        media = round(sum(notas) / len(notas), 2) if notas else 0
+        result.append({
+            "id": str(f["_id"]),
+            "nome": f["nome"],
+            "autor": f["autor"],
+            "genero": f["genero"],
+            "avaliacoes": avaliacoes_publicas,
+            "media": media,
+            "quantidade_avaliacoes": len(notas)
+        })
+    return result
+
+
+
+@app.get("/filmes/{filme_id}", response_model=dict)
+def buscar_filme(filme_id: str):
+    filme = filmes_collection.find_one({"_id": ObjectId(filme_id)})
+    if not filme:
+        raise HTTPException(status_code=404, detail="Filme não encontrado")
+
+    avals = list(avaliacoes_collection.find({"id_filme": filme_id}))
+    notas = [a["nota"] for a in avals]
+    avaliacoes_publicas = []
+
+    for a in avals:
+        usuario = usuarios_collection.find_one({"cpf": a["cpf_usuario"]})
+        nome = usuario["nome"] if usuario else "Desconhecido"
+        avaliacoes_publicas.append({
+            "nome": nome,
+            "nota": a["nota"],
+            "comentario": a["comentario"]
+        })
+
+    media = round(sum(notas) / len(notas), 2) if notas else 0
+
+    return {
+        "id": str(filme["_id"]),
+        "nome": filme["nome"],
+        "autor": filme["autor"],
+        "genero": filme["genero"],
+        "avaliacoes": avaliacoes_publicas,
+        "media": media,
+        "quantidade_avaliacoes": len(notas)
+    }
+
+# --- Buscar filmes por nome e vai utilizar indices--- #
+@app.get("/filmes/busca/nome")
+def buscar_filmes_por_nome_pipeline(nome: str = Query(...)):
+    pipeline = [
+        {
+            "$match": {
+                "nome": {"$regex": nome, "$options": "i"}
+            }
+        },
+        {
+            "$lookup": {
+                "from": "avaliacoes",
+                "localField": "_id",
+                "foreignField": "id_filme",
+                "as": "avaliacoes"
+            }
+        },
+        {
+            "$unwind": {
+                "path": "$avaliacoes",
+                "preserveNullAndEmptyArrays": True
+            }
+        },
+        {
+            "$lookup": {
+                "from": "usuarios",
+                "localField": "avaliacoes.cpf_usuario",
+                "foreignField": "cpf",
+                "as": "usuario"
+            }
+        },
+        {
+            "$unwind": {
+                "path": "$usuario",
+                "preserveNullAndEmptyArrays": True
+            }
+        },
+        {
+            "$group": {
+                "_id": {
+                    "id_filme": "$_id",
+                    "nome": "$nome",
+                    "autor": "$autor",
+                    "genero": "$genero"
+                },
+                "avaliacoes": {
+                    "$push": {
+                        "nome": {"$ifNull": ["$usuario.nome", "Desconhecido"]},
+                        "nota": "$avaliacoes.nota",
+                        "comentario": "$avaliacoes.comentario"
+                    }
+                },
+                "notas": {"$push": "$avaliacoes.nota"}
+            }
+        },
+        {
+            "$project": {
+                "_id": 0,
+                "id": {"$toString": "$_id.id_filme"},
+                "nome": "$_id.nome",
+                "autor": "$_id.autor",
+                "genero": "$_id.genero",
+                "avaliacoes": 1,
+                "media": {
+                    "$cond": {
+                        "if": {"$gt": [{"$size": "$notas"}, 0]},
+                        "then": {"$round": [{"$avg": "$notas"}, 2]},
+                        "else": 0
+                    }
+                },
+                "quantidade_avaliacoes": {
+                    "$size": "$notas"
+                }
+            }
+        }
+    ]
+
+    resultado = list(filmes_collection.aggregate(pipeline))
+    return JSONResponse(content=json.loads(dumps(resultado)))
+# --- Filmes --- #
+@app.post("/filmes", response_model=dict)
+def criar_filme(filme: FilmeCreate):
+    result = filmes_collection.insert_one(filme.dict())
+    return {"id": str(result.inserted_id)}
+
+# --- Usuários --- #
+@app.post("/usuarios", response_model=dict)
+def criar_usuario(usuario: UsuarioCreate):
+    if usuarios_collection.find_one({"cpf": usuario.cpf}):
+        raise HTTPException(status_code=400, detail="CPF já cadastrado")
+    usuarios_collection.insert_one(usuario.dict())
+    return {"mensagem": "Usuário cadastrado com sucesso"}
+
+# --- Avaliações --- #
+@app.post("/avaliacoes", response_model=dict)
+def adicionar_avaliacao(avaliacao: AvaliacaoCreate):
+    usuario = usuarios_collection.find_one({"cpf": avaliacao.cpf_usuario})
+    if not usuario:
+        raise HTTPException(status_code=404, detail="Usuário não encontrado")
+
+    filme = filmes_collection.find_one({"_id": ObjectId(avaliacao.id_filme)})
+    if not filme:
+        raise HTTPException(status_code=404, detail="Filme não encontrado")
+
+    avaliacoes_collection.insert_one(avaliacao.dict())
+    return {"mensagem": "Avaliação adicionada com sucesso"}
+
